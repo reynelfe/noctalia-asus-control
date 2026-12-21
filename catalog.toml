@@ -1,0 +1,11 @@
+[[plugin]]
+id = "reynelfe/asus-control"
+name = "ASUS Control"
+version = "1.0.1"
+plugin_api = 43
+author = "reynelfe"
+license = "MIT"
+icon = "device-laptop"
+description = "Performance profiles, charge limits, keyboard backlight, and sensors for ASUS laptops."
+tags = ["bar", "panel", "service", "shortcut", "hardware", "system"]
+dependencies = ["asusctl", "busctl", "gdbus"]
