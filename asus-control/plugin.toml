@@ -11,12 +11,12 @@
 
 id = "reynelfe/asus-control"
 name = "ASUS Control"
-version = "1.0.0"
+version = "1.0.1"
 plugin_api = 43
 author = "reynelfe"
 license = "MIT"
 icon = "device-laptop"
-description = "Performance profiles, AC/battery auto-switching, battery charge limit, keyboard backlight, sensors, and optional extras for generic ASUS laptops via asusd."
+description = "Performance profiles, charge limits, keyboard backlight, and sensors for ASUS laptops."
 tags = ["bar", "panel", "service", "shortcut", "hardware", "system"]
 dependencies = ["asusctl", "busctl", "gdbus"]
 

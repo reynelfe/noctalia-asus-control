@@ -15,6 +15,7 @@
 -- Event-driven: one `gdbus monitor` stream per active daemon; no idle polling.
 
 local model = require("./lib/model.luau")
+local power = require("./lib/power.luau")
 
 local ASUSD = "xyz.ljones.Asusd"
 local PLATFORM_PATH = "/xyz/ljones"
@@ -47,7 +48,7 @@ local state = {
   failures = 0,
 }
 
-local streams = { asusd = false, gfx = false, upower = false, kbd = false }
+local streams = { asusd = false, gfx = false, upower = false }
 local busy = { asusd = false, gfx = false, upower = false, kbd = false }
 local again = { asusd = false, gfx = false, upower = false, kbd = false }
 local retry = { asusd = false, gfx = false, upower = false, kbd = false }
@@ -60,6 +61,13 @@ local lastAuraMode = nil
 local lastKbdBrightness = nil
 local lastAppliedLed = nil
 local lastRgbKeyboard = nil
+
+-- Last requested (not yet confirmed) write targets. Cycling steps from these
+-- so fast repeats are deterministic, but confirmed state is never mutated
+-- until the daemon/UPower write succeeds and a refresh confirms it.
+local desiredProfile = nil
+local desiredKbdBrightness = nil
+local desiredAuraMode = nil
 
 -- Preferences -------------------------------------------------------------
 
@@ -112,6 +120,85 @@ local function fail(action, result)
   noctalia.notifyError(noctalia.tr("notify.failed", { action = noctalia.tr(action) }), reason)
   state.failures += 1
   publish()
+end
+
+-- Serialized writes ---------------------------------------------------------
+-- One in-flight write per channel; later requests for the same key coalesce
+-- to the latest target while queued. Tasks must not mutate confirmed state:
+-- on success they trigger a refresh that confirms the new value, on failure
+-- they notify once, drop queued same-key writes, and resync via refresh.
+
+local writeChannels = {}
+-- A read started before a successful write is not its confirmation.
+local writeRevision = { asusd = 0, kbd = 0 }
+
+local function channelIdle(name)
+  local ch = writeChannels[name]
+  return ch == nil or (not ch.busy and #ch.queue == 0)
+end
+
+local function pumpWriteChannel(ch)
+  if ch.busy then
+    return
+  end
+  local task = table.remove(ch.queue, 1)
+  if task == nil then
+    return
+  end
+  ch.busy = true
+  local finished = false
+  local function done(ok, result)
+    if finished then
+      return
+    end
+    finished = true
+    ch.busy = false
+    if ok then
+      writeRevision[task.backend] += 1
+      if task.onSuccess ~= nil then
+        task.onSuccess()
+      end
+    else
+      fail(task.actionKey, result)
+      local kept = {}
+      for _, queued in ipairs(ch.queue) do
+        if queued.key ~= task.key then
+          table.insert(kept, queued)
+        end
+      end
+      ch.queue = kept
+      if task.onFailure ~= nil then
+        task.onFailure()
+      end
+    end
+    pumpWriteChannel(ch)
+  end
+  task.send(done)
+end
+
+local function enqueueWrite(name, task)
+  local ch = writeChannels[name]
+  if ch == nil then
+    ch = { busy = false, queue = {} }
+    writeChannels[name] = ch
+  end
+  for i, queued in ipairs(ch.queue) do
+    if queued.key == task.key then
+      ch.queue[i] = task
+      return
+    end
+  end
+  table.insert(ch.queue, task)
+  pumpWriteChannel(ch)
+end
+
+local function sendBusctl(argv, done)
+  local started = noctalia.runAsync(argv, function(result)
+    done(result.exitCode == 0 and not result.timedOut, result)
+  end, CALL_TIMEOUT_MS)
+  if not started then
+    done(false, { stderr = noctalia.tr("error.busy") })
+  end
 end
 
 -- Helpers -----------------------------------------------------------------
@@ -269,6 +356,18 @@ local function applyAsusd(objects)
   end
   lastAuraMode = auraMode
 
+  -- Refresh is the confirmation point: once no write is in flight or queued,
+  -- the fresh daemon values are truth and any desired target is settled.
+  if channelIdle("profile") then
+    desiredProfile = nil
+  end
+  if channelIdle("auraMode") then
+    desiredAuraMode = nil
+  end
+  if fresh.aura ~= nil and channelIdle("kbdBrightness") then
+    desiredKbdBrightness = nil
+  end
+
   state.asusd = fresh
   state.error = nil
   if gfxPresent == false then
@@ -290,11 +389,17 @@ local function refreshAsusd()
     return
   end
   busy.asusd = true
+  local revision = writeRevision.asusd
   local started = noctalia.runAsync({
     "busctl", "--system", "--json=short", "call", ASUSD, "/",
     "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
   }, function(result)
     busy.asusd = false
+    if revision ~= writeRevision.asusd then
+      again.asusd = false
+      refreshAsusd()
+      return
+    end
     local decoded = nil
     if result.exitCode == 0 and not result.timedOut then
       decoded = noctalia.json.decode(result.stdout)
@@ -326,8 +431,14 @@ refreshKbd = function()
     return
   end
   busy.kbd = true
+  local revision = writeRevision.kbd
   local started = noctalia.runAsync({ "sh", "-c", KBD_QUERY }, function(result)
     busy.kbd = false
+    if revision ~= writeRevision.kbd then
+      again.kbd = false
+      refreshKbd()
+      return
+    end
     local values = {}
     for line in string.gmatch(result.stdout or "", "[^\n]+") do
       local decoded = noctalia.json.decode(line)
@@ -335,7 +446,6 @@ refreshKbd = function()
     end
     local maxB, curB = values[1], values[2]
     if type(maxB) == "table" and type(curB) == "table" and type(maxB[1]) == "number" and maxB[1] > 0 then
-      local first = kbdPresent ~= true
       kbdPresent = true
       local newBrightness = math.clamp(curB[1], 0, maxB[1])
       if lastKbdBrightness ~= nil and newBrightness ~= lastKbdBrightness and noctalia.getConfig("show_osd") ~= false then
@@ -348,12 +458,15 @@ refreshKbd = function()
         maxBrightness = maxB[1],
         brightness = newBrightness,
       }
-      if first then
-        startStreams()
+      if channelIdle("kbdBrightness") then
+        desiredKbdBrightness = nil
       end
     else
       kbdPresent = false
       state.kbd = nil
+      if channelIdle("kbdBrightness") then
+        desiredKbdBrightness = nil
+      end
     end
     publish()
     if again.kbd then
@@ -423,11 +536,17 @@ local function refreshCharge()
     return
   end
   busy.upower = true
+  local path = batteryPath
   local started = noctalia.runAsync({
-    "busctl", "--system", "--json=short", "call", UPOWER, batteryPath,
+    "busctl", "--system", "--json=short", "call", UPOWER, path,
     "org.freedesktop.DBus.Properties", "GetAll", "s", UPOWER_DEVICE,
   }, function(result)
     busy.upower = false
+    if batteryPath ~= path then
+      again.upower = false
+      refreshCharge()
+      return
+    end
     local decoded = result.exitCode == 0 and noctalia.json.decode(result.stdout) or nil
     local p = type(decoded) == "table" and type(decoded.data) == "table" and decoded.data[1] or nil
     local function value(key)
@@ -475,7 +594,6 @@ local function tryBattery(candidates, i)
       findingBattery = false
       batteryPath = path
       refreshCharge()
-      startStreams()
     else
       tryBattery(candidates, i + 1)
     end
@@ -540,9 +658,19 @@ local function onGfxLine(line)
     streams.gfx = false
     return
   end
+  if string.find(line, " does not have an owner", 1, true) then
+    gfxPresent = false
+    state.gpu = firmwareGpu()
+    publish()
+    return
+  end
   if string.find(line, ".Notify", 1, true) or string.find(line, " is owned by ", 1, true) then
     refreshGfx()
   end
+end
+
+local function kbdProbeWanted()
+  return state.asusd == nil or state.asusd.aura == nil
 end
 
 local function onUpowerLine(line)
@@ -550,18 +678,63 @@ local function onUpowerLine(line)
     streams.upower = false
     return
   end
-  if string.find(line, "ChargeThreshold", 1, true) or string.find(line, "ChargeEndThreshold", 1, true) then
-    refreshCharge()
-  end
-end
-
-local function onKbdLine(line)
-  if line == CLOSED then
-    streams.kbd = false
+  -- Late discovery: cached "absent" results (no battery / no KbdBacklight)
+  -- recover purely from daemon/device signals, never from idle polling.
+  if string.find(line, " does not have an owner", 1, true) then
+    batteryPath = nil
+    noBattery = false
+    state.charge = nil
+    kbdPresent = false
+    state.kbd = nil
+    lastKbdBrightness = nil
+    publish()
     return
   end
-  if string.find(line, "BrightnessChanged", 1, true) then
-    refreshKbd()
+  if string.find(line, " is owned by ", 1, true) then
+    if batteryPath == nil then
+      noBattery = false
+      findBattery()
+    else
+      refreshCharge()
+    end
+    if kbdProbeWanted() then
+      refreshKbd()
+    end
+    return
+  end
+  if string.find(line, "DeviceAdded", 1, true) then
+    if batteryPath == nil then
+      noBattery = false
+      findBattery()
+    end
+    if kbdPresent ~= true and kbdProbeWanted() then
+      refreshKbd()
+    end
+    return
+  end
+  if string.find(line, "DeviceRemoved", 1, true) then
+    if batteryPath ~= nil and string.find(line, batteryPath, 1, true) then
+      batteryPath = nil
+      noBattery = false
+      state.charge = nil
+      publish()
+      findBattery()
+    elseif batteryPath == nil then
+      noBattery = false
+      findBattery()
+    end
+    return
+  end
+  if string.find(line, UPOWER_KBD_PATH, 1, true) then
+    if kbdProbeWanted() and (kbdPresent ~= true or string.find(line, "BrightnessChanged", 1, true)) then
+      refreshKbd()
+    end
+    return
+  end
+  if batteryPath ~= nil and string.find(line, batteryPath .. ":", 1, true)
+    and (string.find(line, "ChargeThreshold", 1, true) or string.find(line, "ChargeEndThreshold", 1, true))
+  then
+    refreshCharge()
   end
 end
 
@@ -574,20 +747,13 @@ startStreams = function()
   if not streams.asusd then
     streams.asusd = noctalia.runStream(`gdbus monitor --system --dest {ASUSD}; echo '{CLOSED}'`, onAsusdLine)
   end
-  if gfxPresent and not streams.gfx then
+  -- These monitors stay up even when the daemon is absent: gdbus reports
+  -- name-owner changes when it (re)appears, which drives late discovery.
+  if not streams.gfx then
     streams.gfx = noctalia.runStream(`gdbus monitor --system --dest {GFX}; echo '{CLOSED}'`, onGfxLine)
   end
-  if batteryPath ~= nil and not streams.upower then
-    streams.upower = noctalia.runStream(
-      `gdbus monitor --system --dest {UPOWER} --object-path {batteryPath}; echo '{CLOSED}'`,
-      onUpowerLine
-    )
-  end
-  if kbdPresent and not streams.kbd then
-    streams.kbd = noctalia.runStream(
-      `gdbus monitor --system --dest {UPOWER} --object-path {UPOWER_KBD_PATH}; echo '{CLOSED}'`,
-      onKbdLine
-    )
+  if not streams.upower then
+    streams.upower = noctalia.runStream(`gdbus monitor --system --dest {UPOWER}; echo '{CLOSED}'`, onUpowerLine)
   end
 end
 
@@ -615,6 +781,7 @@ local function setLedColour(r, g, b)
     tostring(d[5] or "Med"), tostring(d[6] or "Right"),
   }, function(result)
     if result.exitCode ~= 0 or result.timedOut then
+      lastAppliedLed = nil
       fail("action.keyboard_colour", result)
     end
   end, CALL_TIMEOUT_MS)
@@ -645,15 +812,43 @@ end
 
 -- Actions -----------------------------------------------------------------
 
-local function pluggedIn()
-  local supplies = noctalia.listDir("/sys/class/power_supply") or {}
-  for _, name in ipairs(supplies) do
-    local base = `/sys/class/power_supply/{name}`
-    if noctalia.string.trim(noctalia.readFile(`{base}/type`) or "") == "Mains" then
-      return noctalia.string.trim(noctalia.readFile(`{base}/online`) or "") == "1"
-    end
+-- Property for a "current profile" write, evaluated at send time. Unknown
+-- power (nil) writes the current profile only; it must never overwrite the
+-- AC/battery defaults.
+local function currentProfileProp()
+  local a = state.asusd
+  local onAc = power.pluggedIn(noctalia)
+  if onAc == true and a ~= nil and a.changeOnAc == true then
+    return "PlatformProfileOnAc"
   end
-  return true
+  if onAc == false and a ~= nil and a.changeOnBattery == true then
+    return "PlatformProfileOnBattery"
+  end
+  return "PlatformProfile"
+end
+
+local function platformTask(key, actionKey, prop, signature, value)
+  return {
+    key = key,
+    backend = "asusd",
+    actionKey = actionKey,
+    send = function(done)
+      local p = type(prop) == "function" and prop() or prop
+      sendBusctl(
+        { "busctl", "--system", "set-property", ASUSD, PLATFORM_PATH, PLATFORM, p, signature, tostring(value) },
+        done
+      )
+    end,
+    onSuccess = function()
+      refreshAsusd()
+    end,
+    onFailure = function()
+      if key == "current" then
+        desiredProfile = nil
+      end
+      refreshAsusd()
+    end,
+  }
 end
 
 local function run(argv, actionKey, after)
@@ -678,35 +873,28 @@ end
 local ACTIONS = {}
 
 function ACTIONS.profile(value)
-  local a = state.asusd
-  local onAc = pluggedIn()
-  local prop = "PlatformProfile"
-  if onAc and a ~= nil and a.changeOnAc == true then
-    prop = "PlatformProfileOnAc"
-  elseif (not onAc) and a ~= nil and a.changeOnBattery == true then
-    prop = "PlatformProfileOnBattery"
-  end
-  setProperty(PLATFORM_PATH, PLATFORM, prop, "u", value, "action.profile")
+  desiredProfile = tonumber(value) or value
+  enqueueWrite("profile", platformTask("current", "action.profile", currentProfileProp, "u", value))
 end
 
 function ACTIONS.profileOnAc(value)
-  setProperty(PLATFORM_PATH, PLATFORM, "PlatformProfileOnAc", "u", value, "action.power_tuning")
+  enqueueWrite("profile", platformTask("onAc", "action.power_tuning", "PlatformProfileOnAc", "u", value))
 end
 
 function ACTIONS.profileOnBattery(value)
-  setProperty(PLATFORM_PATH, PLATFORM, "PlatformProfileOnBattery", "u", value, "action.power_tuning")
+  enqueueWrite("profile", platformTask("onBattery", "action.power_tuning", "PlatformProfileOnBattery", "u", value))
 end
 
 function ACTIONS.changeOnAc(on)
-  setProperty(PLATFORM_PATH, PLATFORM, "ChangePlatformProfileOnAc", "b", on and "true" or "false", "action.power_tuning")
+  enqueueWrite("profile", platformTask("changeOnAc", "action.power_tuning", "ChangePlatformProfileOnAc", "b", on and "true" or "false"))
 end
 
 function ACTIONS.changeOnBattery(on)
-  setProperty(PLATFORM_PATH, PLATFORM, "ChangePlatformProfileOnBattery", "b", on and "true" or "false", "action.power_tuning")
+  enqueueWrite("profile", platformTask("changeOnBattery", "action.power_tuning", "ChangePlatformProfileOnBattery", "b", on and "true" or "false"))
 end
 
 function ACTIONS.linkedEpp(on)
-  setProperty(PLATFORM_PATH, PLATFORM, "PlatformProfileLinkedEpp", "b", on and "true" or "false", "action.power_tuning")
+  enqueueWrite("profile", platformTask("linkedEpp", "action.power_tuning", "PlatformProfileLinkedEpp", "b", on and "true" or "false"))
 end
 
 function ACTIONS.cycleProfile(delta)
@@ -714,10 +902,10 @@ function ACTIONS.cycleProfile(delta)
   if a == nil then
     return
   end
-  local target = model.stepProfile(a.profile, a.profileChoices, delta or 1)
+  local base = desiredProfile ~= nil and desiredProfile or a.profile
+  local target = model.stepProfile(base, a.profileChoices, delta or 1)
   if target ~= nil then
     ACTIONS.profile(target)
-    a.profile = target
   end
 end
 
@@ -795,16 +983,51 @@ end
 function ACTIONS.keyboardBrightness(value)
   local aura = ledData()
   if aura ~= nil then
-    setProperty(aura.path, AURA, "Brightness", "u", value, "action.keyboard")
+    desiredKbdBrightness = tonumber(value) or value
+    local path = aura.path
+    enqueueWrite("kbdBrightness", {
+      key = "brightness",
+      backend = "asusd",
+      actionKey = "action.keyboard",
+      send = function(done)
+        sendBusctl({ "busctl", "--system", "set-property", ASUSD, path, AURA, "Brightness", "u", tostring(value) }, done)
+      end,
+      onSuccess = function()
+        refreshAsusd()
+      end,
+      onFailure = function()
+        desiredKbdBrightness = nil
+        refreshAsusd()
+      end,
+    })
     return
   end
   if state.kbd ~= nil then
     local target = math.clamp(math.round(tonumber(value) or 0), 0, state.kbd.maxBrightness)
-    run({
-      "busctl", "--system", "call", UPOWER, UPOWER_KBD_PATH, UPOWER_KBD, "SetBrightness", "i", tostring(target),
-    }, "action.keyboard", function()
-      refreshKbd()
-    end)
+    desiredKbdBrightness = target
+    enqueueWrite("kbdBrightness", {
+      key = "brightness",
+      backend = "kbd",
+      actionKey = "action.keyboard",
+      send = function(done)
+        local k = state.kbd
+        if k == nil then
+          done(true, nil)
+          return
+        end
+        local v = math.clamp(target, 0, k.maxBrightness)
+        sendBusctl({
+          "busctl", "--system", "call", UPOWER, UPOWER_KBD_PATH, UPOWER_KBD, "SetBrightness", "i", tostring(v),
+        }, done)
+      end,
+      onSuccess = function()
+        refreshKbd()
+      end,
+      onFailure = function()
+        desiredKbdBrightness = nil
+        refreshKbd()
+      end,
+    })
   end
 end
 
@@ -815,30 +1038,46 @@ function ACTIONS.cycleKbdBrightness(delta)
     if #choices == 0 then
       return
     end
+    local base = desiredKbdBrightness ~= nil and desiredKbdBrightness or aura.brightness
     local idx = 1
     for i, v in ipairs(choices) do
-      if v == aura.brightness then
+      if v == base then
         idx = i
         break
       end
     end
     local nextVal = choices[((idx - 1 + (delta or 1)) % #choices) + 1]
     ACTIONS.keyboardBrightness(nextVal)
-    aura.brightness = nextVal
     return
   end
   if state.kbd ~= nil and state.kbd.maxBrightness > 0 then
+    local base = desiredKbdBrightness ~= nil and desiredKbdBrightness or state.kbd.brightness
     local count = state.kbd.maxBrightness + 1
-    local nextVal = ((state.kbd.brightness + (delta or 1)) % count)
+    local nextVal = ((base + (delta or 1)) % count)
     ACTIONS.keyboardBrightness(nextVal)
-    state.kbd.brightness = nextVal
   end
 end
 
 function ACTIONS.keyboardMode(value)
   local aura = ledData()
   if aura ~= nil then
-    setProperty(aura.path, AURA, "LedMode", "u", value, "action.keyboard")
+    desiredAuraMode = tonumber(value) or value
+    local path = aura.path
+    enqueueWrite("auraMode", {
+      key = "mode",
+      backend = "asusd",
+      actionKey = "action.keyboard",
+      send = function(done)
+        sendBusctl({ "busctl", "--system", "set-property", ASUSD, path, AURA, "LedMode", "u", tostring(value) }, done)
+      end,
+      onSuccess = function()
+        refreshAsusd()
+      end,
+      onFailure = function()
+        desiredAuraMode = nil
+        refreshAsusd()
+      end,
+    })
   end
 end
 
@@ -848,16 +1087,16 @@ function ACTIONS.cycleAura(delta)
   if #modes == 0 then
     return
   end
+  local base = desiredAuraMode ~= nil and desiredAuraMode or aura.mode
   local current = 0
   for i, m in ipairs(modes) do
-    if m == aura.mode then
+    if m == base then
       current = i
       break
     end
   end
   local nextIndex = current == 0 and 1 or ((current - 1 + delta) % #modes) + 1
   ACTIONS.keyboardMode(modes[nextIndex])
-  aura.mode = modes[nextIndex]
 end
 
 function ACTIONS.followTheme(on)

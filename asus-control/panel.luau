@@ -6,6 +6,7 @@
 -- are read from sysfs once per second only while the panel is open.
 
 local model = require("./lib/model.luau")
+local power = require("./lib/power.luau")
 
 local snapshot = { available = false }
 local live = {}
@@ -39,7 +40,6 @@ local function discover()
     ssdTemp = nil,
     gpu = nil,
     gpuName = nil,
-    mains = nil,
     battery = nil,
   }
   local fallbackTemp = nil
@@ -112,9 +112,7 @@ local function discover()
   for _, name in ipairs(noctalia.listDir("/sys/class/power_supply") or {}) do
     local base = `/sys/class/power_supply/{name}`
     local kind = read(`{base}/type`)
-    if kind == "Mains" then
-      paths.mains = base
-    elseif kind == "Battery" and paths.battery == nil and read(`{base}/scope`) ~= "Device" then
+    if kind == "Battery" and paths.battery == nil and read(`{base}/scope`) ~= "Device" then
       paths.battery = base
     end
   end
@@ -142,9 +140,7 @@ local function sample()
   if paths.gpu ~= nil then
     fresh.gpu = read(paths.gpu)
   end
-  if paths.mains ~= nil then
-    fresh.pluggedIn = read(`{paths.mains}/online`) == "1"
-  end
+  fresh.pluggedIn = power.pluggedIn(noctalia)
   if paths.battery ~= nil then
     fresh.capacity = tonumber(read(`{paths.battery}/capacity`))
     fresh.status = read(`{paths.battery}/status`)
