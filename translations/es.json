@@ -1,0 +1,149 @@
+{
+  "action": {
+    "boot_sound": "cambiar el sonido de arranque",
+    "charge_limit": "cambiar el límite de carga",
+    "full_charge": "iniciar la carga completa",
+    "gpu_mode": "cambiar el modo gráfico",
+    "keyboard": "cambiar la iluminación del teclado",
+    "keyboard_colour": "cambiar el color del teclado",
+    "overdrive": "cambiar overdrive del panel",
+    "power_tuning": "actualizar ajustes de energía",
+    "profile": "cambiar el modo de rendimiento",
+    "slash": "cambiar la iluminación Slash"
+  },
+  "aura": {
+    "breathe": "Respiración",
+    "other": "Otro",
+    "pulse": "Pulso",
+    "rainbow_cycle": "Ciclo arcoíris",
+    "rainbow_wave": "Onda arcoíris",
+    "static": "Estático"
+  },
+  "battery": {
+    "current_limit": "Límite de carga",
+    "full_once": "Cargar al 100% una vez",
+    "limit": "Limitar carga al {percent}%",
+    "limit_value": "{percent}%",
+    "max_limit": "Máximo (100%)"
+  },
+  "display": {
+    "boot_sound": "Sonido de arranque (POST)",
+    "overdrive": "Overdrive del panel"
+  },
+  "error": {
+    "busy": "Hay demasiados comandos en ejecución. Intenta de nuevo en un momento.",
+    "hint": "Instala asusctl y activa asusd.service.",
+    "no_asusd": "asusd no está ejecutándose",
+    "no_platform": "asusd no expone controles de plataforma en este equipo",
+    "no_tools": "Se requieren busctl y gdbus (systemd y glib2)"
+  },
+  "gpu": {
+    "asleep": "GPU {vendor} en reposo",
+    "awake": "GPU {vendor} activa",
+    "cancel": "Cancelar",
+    "eco": "Eco",
+    "log_out": "Cerrar sesión",
+    "mode": "Modo",
+    "off": "GPU dedicada apagada",
+    "other": "Personalizado",
+    "pending_logout": "Cierra sesión para cambiar a {mode}",
+    "pending_reboot": "Reinicia para cambiar a {mode}",
+    "restart": "Reiniciar",
+    "standard": "Estándar",
+    "ultimate": "Ultimate"
+  },
+  "keyboard": {
+    "high": "Alto",
+    "low": "Bajo",
+    "medium": "Medio",
+    "off": "Apagado",
+    "on": "Encendido"
+  },
+  "lighting": {
+    "animation": "Animación",
+    "colour": "Color",
+    "effect": "Efecto",
+    "follow_theme": "Igualar color del tema",
+    "keyboard": "Teclado",
+    "keyboard_upower": "Retroiluminación del teclado",
+    "slash": "Iluminación Slash"
+  },
+  "notify": {
+    "failed": "No se pudo {action}"
+  },
+  "panel": {
+    "settings": "Configuración"
+  },
+  "performance": {
+    "ac_default": "Por defecto enchufado",
+    "auto_ac": "Cambio automático al enchufar",
+    "auto_battery": "Cambio automático con batería",
+    "battery_default": "Por defecto con batería",
+    "defaults": "Batería: {battery} · Enchufado: {ac}",
+    "link_epp": "Vincular EPP de CPU al perfil"
+  },
+  "plugin": {
+    "name": "ASUS Control"
+  },
+  "power": {
+    "battery": "Con batería",
+    "charging": "Cargando",
+    "held": "Limitada",
+    "plugged_in": "Enchufado"
+  },
+  "profile": {
+    "balanced": "Equilibrado",
+    "custom": "Personalizado",
+    "performance": "Rendimiento",
+    "silent": "Silencioso"
+  },
+  "section": {
+    "battery": "Batería",
+    "display": "Pantalla y firmware",
+    "graphics": "Gráficos",
+    "lighting": "Iluminación",
+    "performance": "Rendimiento",
+    "sensors": "Sensores"
+  },
+  "sensors": {
+    "cpu": "CPU",
+    "cpu_fan": "Ventilador CPU",
+    "gpu": "GPU",
+    "gpu_fan": "Ventilador GPU",
+    "idle": "Apagado",
+    "mid_fan": "Ventilador central",
+    "rpm": "{rpm} rpm",
+    "ssd": "SSD",
+    "thermal": "Sistema"
+  },
+  "settings": {
+    "rgb_keyboard": {
+      "description": "Actívalo solo si tu laptop ASUS tiene teclado RGB con Aura. La mayoría de Vivobook, Zenbook y modelos de un solo color deben dejarlo desactivado.",
+      "label": "Teclado RGB Aura"
+    },
+    "scroll_changes_mode": {
+      "description": "Un giro de la rueda sobre el ícono cambia al siguiente modo.",
+      "label": "La rueda cambia de modo"
+    },
+    "show_label": {
+      "description": "Muestra el nombre del modo junto al ícono en barras horizontales.",
+      "label": "Mostrar nombre del modo"
+    },
+    "show_osd": {
+      "description": "Muestra brevemente en pantalla el nuevo modo de rendimiento o estado del teclado.",
+      "label": "Mostrar cambios en pantalla"
+    },
+    "show_power_tuning": {
+      "description": "Muestra los interruptores de cambio automático AC/batería, perfiles por defecto y vinculación EPP en el panel.",
+      "label": "Mostrar automatización de energía"
+    }
+  },
+  "tooltip": {
+    "battery": "Batería",
+    "full": "Carga al 100%",
+    "graphics": "Gráficos",
+    "keyboard": "Teclado",
+    "limit": "Límite {percent}%",
+    "mode": "Modo"
+  }
+}
